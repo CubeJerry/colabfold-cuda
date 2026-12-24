@@ -2474,7 +2474,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   static const int fl8QwgMinN = getenv("AF3_FL8_QWG_MIN_N") ? atoi(getenv("AF3_FL8_QWG_MIN_N")) : 700;
   static const int fl8Pair8 = getenv("AF3_FL8_PAIR8") ? atoi(getenv("AF3_FL8_PAIR8")) : 1;
   static const int fl8Pair8R1 = getenv("AF3_FL8_PAIR8_R1") ? atoi(getenv("AF3_FL8_PAIR8_R1")) : 1;
-  static const int fl8Pair8_600 = getenv("AF3_FL8_PAIR8_600") ? atoi(getenv("AF3_FL8_PAIR8_600")) : 0;
+  static const int fl8Pair8_600 = getenv("AF3_FL8_PAIR8_600") ? atoi(getenv("AF3_FL8_PAIR8_600")) : 1;
   static const int fl4x4Pdl = getenv("AF3_FL4X4_PDL") ? atoi(getenv("AF3_FL4X4_PDL")) : -1;
   const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
