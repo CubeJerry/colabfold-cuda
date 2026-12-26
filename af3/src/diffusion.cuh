@@ -5214,7 +5214,7 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  const float mean = s * (1.f / 768.f);
+  const float mean = __fdiv_rn(s, 768.f);
   float q = 0.f;
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
@@ -5223,7 +5223,7 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-  const float inv = rsqrtf(q * (1.f / 768.f) + 1e-5f);
+  const float inv = rsqrtf(__fdiv_rn(q, 768.f) + 1e-5f);
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
     const int c = i * 128 + lane * 4;
@@ -5294,6 +5294,176 @@ inline void decoderNorm(const DtParts& p, const float* act, half* actH, int n, s
     if (lr.pending && lr.actBf) addLnHalf768K<true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
     else if (lr.pending) addLnHalf768K<true, false><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
     else addLnHalf768K<false><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o);
+  }
+}
+
+// Frame-locked ODE-tail TaylorSeer feature caching for diffusion (Tier 3: --approx).
+// Strictly gated behind lfmath::allowApprox(): default non---approx runs ALWAYS return false (0-ULP bit-exact).
+// Under --approx, enabled by default in the deterministic ODE tail (sigma <= gammaMin); compile-time
+// --define=LF_DIFF_CACHE=0 or runtime LF_DIFF_CACHE=0 disables it cleanly.
+#ifndef LF_DIFF_CACHE
+#define LF_DIFF_CACHE 1
+#endif
+inline bool diffCacheEnabled() {
+  if (!lfmath::allowApprox()) return false;
+  if (const char* e = getenv("LF_DIFF_CACHE")) return atoi(e) != 0;
+  return LF_DIFF_CACHE != 0;
+}
+enum DiffCacheStepKind : int { DC_PLAIN = 0, DC_ANCHOR = 1, DC_CACHE = 2 };
+struct DiffCacheCtrl { int writeSlot, currSlot, prevSlot; float alpha; };
+struct DiffCacheRuntime {
+  int stepKind = DC_PLAIN;
+  int writeSlot = 0;
+  int currSlot = 0;
+  int prevSlot = 0;
+  float alpha = 0.f;
+};
+__global__ void setDiffCacheCtrlK(DiffCacheCtrl* __restrict__ ctrl, int writeSlot, int currSlot, int prevSlot, float alpha) {
+  ctrl->writeSlot = writeSlot;
+  ctrl->currSlot  = currSlot;
+  ctrl->prevSlot  = prevSlot;
+  ctrl->alpha     = alpha;
+}
+template <bool ADD, bool ACT16>
+__global__ void __launch_bounds__(192)
+recordTokenDelta768K(const float* __restrict__ actPart, const float* __restrict__ aInPart,
+                     const half* __restrict__ y, const half* gate, int ld, int period, size_t rCount,
+                     const __nv_bfloat16* __restrict__ actBf,
+                     float* __restrict__ deltaBuf, const DiffCacheCtrl* __restrict__ ctrl,
+                     size_t totalElems, size_t r0) {
+  if constexpr (ADD) {
+    const unsigned long long oR = LF_DT_OFF[1];
+    if (oR) gate += oR;
+  }
+  const size_t pr = ADD ? (size_t)blockIdx.x : 0;
+  const size_t r  = ADD ? ((size_t)blockIdx.y * (size_t)period + pr) : (size_t)blockIdx.x;
+  if (r >= rCount) return;
+  const int c = threadIdx.x << 2;
+  float4 v;
+  if constexpr (ACT16) {
+    const uint2 u = *reinterpret_cast<const uint2*>(actBf + r * 768 + c);
+    v = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                    __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+  } else {
+    v = *reinterpret_cast<const float4*>(actPart + r * 768 + c);
+  }
+  if constexpr (ADD) {
+    const float4 yv = load4(y + r * 768 + c);
+    const float4 gv = load4(gate + pr * ld + c);
+    v.x += yv.x * sigmH(gv.x);
+    v.y += yv.y * sigmH(gv.y);
+    v.z += yv.z * sigmH(gv.z);
+    v.w += yv.w * sigmH(gv.w);
+  }
+  const float4 in4 = *reinterpret_cast<const float4*>(aInPart + r * 768 + c);
+  const float4 d4 = make_float4(v.x - in4.x, v.y - in4.y, v.z - in4.z, v.w - in4.w);
+  const int ws = ctrl->writeSlot & 1;
+  float* dst = deltaBuf + (size_t)ws * totalElems + (r0 + r) * 768 + c;
+  *reinterpret_cast<float4*>(dst) = d4;
+}
+__global__ void __launch_bounds__(256)
+recordTokenDeltaPlainK(const float* __restrict__ act, const float* __restrict__ aIn,
+                       float* __restrict__ deltaBuf, const DiffCacheCtrl* __restrict__ ctrl,
+                       size_t totalElems) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= totalElems) return;
+  const int ws = ctrl->writeSlot & 1;
+  deltaBuf[(size_t)ws * totalElems + i] = act[i] - aIn[i];
+}
+__global__ void __launch_bounds__(256)
+taylorExtrapolateLnHalf768K(const float* __restrict__ act, const float* __restrict__ deltaBuf,
+                            const DiffCacheCtrl* __restrict__ ctrl, size_t rows,
+                            const float* __restrict__ scale, const float* __restrict__ offset,
+                            half* __restrict__ out) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t r = (size_t)blockIdx.x * 8 + warp;
+  if (r >= rows) return;
+  const int cs = ctrl->currSlot & 1;
+  const int ps = ctrl->prevSlot & 1;
+  float alpha = ctrl->alpha;
+  if (!isfinite(alpha) || alpha < 0.f) alpha = 0.f;
+  else if (alpha > 1.25f) alpha = 1.25f;
+  const size_t totalElems = rows * 768;
+  const float* aRow = act + r * 768;
+  const float* cRow = deltaBuf + (size_t)cs * totalElems + r * 768;
+  const float* pRow = deltaBuf + (size_t)ps * totalElems + r * 768;
+  float4 v[6];
+  float s = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const float4 a4 = *reinterpret_cast<const float4*>(aRow + c);
+    const float4 c4 = *reinterpret_cast<const float4*>(cRow + c);
+    const float4 p4 = *reinterpret_cast<const float4*>(pRow + c);
+    v[i].x = a4.x + fmaf(alpha, c4.x - p4.x, c4.x);
+    v[i].y = a4.y + fmaf(alpha, c4.y - p4.y, c4.y);
+    v[i].z = a4.z + fmaf(alpha, c4.z - p4.z, c4.z);
+    v[i].w = a4.w + fmaf(alpha, c4.w - p4.w, c4.w);
+    s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = __fdiv_rn(s, 768.f);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+    q += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(__fdiv_rn(q, 768.f) + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const float4 sc = *reinterpret_cast<const float4*>(scale + c);
+    const float4 of = offset ? *reinterpret_cast<const float4*>(offset + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __half2 h0 = __floats2half2_rn(v[i].x * inv * sc.x + of.x, v[i].y * inv * sc.y + of.y);
+    __half2 h1 = __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
+  }
+}
+__global__ void __launch_bounds__(256)
+taylorExtrapolateF32K(float* __restrict__ act, const float* __restrict__ deltaBuf,
+                      const DiffCacheCtrl* __restrict__ ctrl, size_t totalElems) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= totalElems) return;
+  const int cs = ctrl->currSlot & 1;
+  const int ps = ctrl->prevSlot & 1;
+  float alpha = ctrl->alpha;
+  if (!isfinite(alpha) || alpha < 0.f) alpha = 0.f;
+  else if (alpha > 1.25f) alpha = 1.25f;
+  const float dc = deltaBuf[(size_t)cs * totalElems + i];
+  const float dp = deltaBuf[(size_t)ps * totalElems + i];
+  act[i] += fmaf(alpha, dc - dp, dc);
+}
+inline void recordTokenDelta(const DtParts& p, const float* act, const float* aIn,
+                             float* deltaBuf, const DiffCacheCtrl* ctrl, int n, size_t rows, int perToken, bool dec16) {
+  const size_t totalElems = rows * (size_t)perToken;
+  if (dec16 && perToken == 768) {
+    for (int k = 0; k < 2; ++k) {
+      const size_t r0 = k ? (size_t)p.cut * n : 0;
+      const size_t r = k ? rows - r0 : std::min(rows, (size_t)p.cut * n);
+      if (!r) continue;
+      const DtLastRes& lr = p.r[k];
+      const float* actPart = act + r0 * 768;
+      const float* aInPart = aIn + r0 * 768;
+      if (lr.pending && lr.period > 0 && lr.actBf) {
+        const dim3 grid((unsigned)lr.period, (unsigned)((r + lr.period - 1) / lr.period));
+        recordTokenDelta768K<true, true><<<grid, 192, 0, STREAM>>>(
+            actPart, aInPart, lr.y, lr.g, lr.ld, lr.period, r, lr.actBf, deltaBuf, ctrl, totalElems, r0);
+      } else if (lr.pending && lr.period > 0) {
+        const dim3 grid((unsigned)lr.period, (unsigned)((r + lr.period - 1) / lr.period));
+        recordTokenDelta768K<true, false><<<grid, 192, 0, STREAM>>>(
+            actPart, aInPart, lr.y, lr.g, lr.ld, lr.period, r, nullptr, deltaBuf, ctrl, totalElems, r0);
+      } else {
+        recordTokenDelta768K<false, false><<<dim3((unsigned)r, 1), 192, 0, STREAM>>>(
+            actPart, aInPart, nullptr, nullptr, 0, 1, r, nullptr, deltaBuf, ctrl, totalElems, r0);
+      }
+    }
+  } else {
+    recordTokenDeltaPlainK<<<blocks(totalElems), 256, 0, STREAM>>>(act, aIn, deltaBuf, ctrl, totalElems);
   }
 }
 
@@ -5715,6 +5885,25 @@ struct DiffusionFold {
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
+  cudaGraphExec_t anchorGraph = nullptr; const float* anchorGraphInput = nullptr; int anchorGraphNs = 0; bool anchorEager = false;
+  cudaGraphExec_t cacheGraph = nullptr;  const float* cacheGraphInput = nullptr;  int cacheGraphNs = 0;  bool cacheEager = false;
+  DiffCacheRuntime ts{};
+  void resetTaylorSeer(bool mayThrow = true) {
+    if (anchorGraph) {
+      if (mayThrow) CK(cudaGraphExecDestroy(anchorGraph));
+      else (void)cudaGraphExecDestroy(anchorGraph);
+      anchorGraph = nullptr;
+    }
+    if (cacheGraph) {
+      if (mayThrow) CK(cudaGraphExecDestroy(cacheGraph));
+      else (void)cudaGraphExecDestroy(cacheGraph);
+      cacheGraph = nullptr;
+    }
+    anchorGraphInput = cacheGraphInput = nullptr;
+    anchorGraphNs = cacheGraphNs = 0;
+    anchorEager = cacheEager = false;
+    ts = DiffCacheRuntime{};
+  }
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -6380,10 +6569,13 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (...and form 1 on a Hopper card, beside its fused kernels: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens
   // and 200.7 -> 177.9 at 512 with both; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level; folds byte-identical)
   const int forkOn = LF_AF3_FORK == 2 && hopperKernels() ? 3 : LF_AF3_FORK;
+  const int tsKind = f.ts.stepKind;
+  const bool tsCache = (tsKind == DC_CACHE);
+  const bool tsAnchor = (tsKind == DC_ANCHOR);
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
-  const bool fork = (forkOn & 1) && sideOk;
-  DT_FORK = (forkOn & 2) && sideOk;
+  const bool fork = !tsCache && (forkOn & 1) && sideOk;
+  DT_FORK = !tsCache && (forkOn & 2) && sideOk;
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
@@ -6403,18 +6595,38 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
-                                          f.preAsked);
-  DT_PHASE = 0; DT_FORK = false;
-  stage("d.transformer");
-  dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
   half* actH = nullptr;
-  if (dec16) {
-    actH = scratch<half>("dn.actH", rows * perToken);
-    decoderNorm(parts, act, actH, n, rows);
-  } else
-    layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+  if (tsCache) {
+    float* deltaBuf = scratch<float>("ts.delta", 2 * rp);
+    const DiffCacheCtrl* ctrl = scratch<DiffCacheCtrl>("ts.ctrl", 1);
+    DT_PHASE = 0; DT_FORK = false;
+    stage("d.transformer");
+    if (dec16) {
+      actH = scratch<half>("dn.actH", rows * perToken);
+      taylorExtrapolateLnHalf768K<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
+          act, deltaBuf, ctrl, rows, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    } else {
+      taylorExtrapolateF32K<<<blocks(rp), 256, 0, STREAM>>>(act, deltaBuf, ctrl, rp);
+      layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+    }
+  } else {
+    float* aIn = tsAnchor ? scratch<float>("ts.ain", rp) : nullptr;
+    float* deltaBuf = tsAnchor ? scratch<float>("ts.delta", 2 * rp) : nullptr;
+    const DiffCacheCtrl* ctrl = tsAnchor ? scratch<DiffCacheCtrl>("ts.ctrl", 1) : nullptr;
+    if (tsAnchor) CK(cudaMemcpyAsync(aIn, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
+                                            f.preAsked);
+    DT_PHASE = 0; DT_FORK = false;
+    stage("d.transformer");
+    if (tsAnchor) recordTokenDelta(parts, act, aIn, deltaBuf, ctrl, n, rows, perToken, dec16);
+    dtap("transformer.out", act, rows * perToken);
+    if (dec16) {
+      actH = scratch<half>("dn.actH", rows * perToken);
+      decoderNorm(parts, act, actH, n, rows);
+    } else
+      layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+  }
   if (tok) {
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
@@ -6461,7 +6673,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
     const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
-    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
+    if (f.ts.stepKind != DC_CACHE && f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
@@ -6490,10 +6702,55 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     dtCondOffZero();
   } else { setNoise(noiseLevel); dtCondOffZero(); }
   DT_PRE_ON = f.usePre && f.preG;
+  if (f.ts.stepKind != DC_PLAIN) {
+    DiffCacheCtrl* ctrl = scratch<DiffCacheCtrl>("ts.ctrl", 1);
+    setDiffCacheCtrlK<<<1, 1, 0, STREAM>>>(ctrl, f.ts.writeSlot, f.ts.currSlot, f.ts.prevSlot, f.ts.alpha);
+  }
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+  if (newShape) { f.anchorEager = false; f.cacheEager = false; }
+  if (f.ts.stepKind == DC_ANCHOR) {
+    if (!GRAPHS || STAGES || f.calls++ == 0 || !f.anchorEager ||
+        (newShape && (!f.anchorGraph || positionsNoisy != f.anchorGraphInput || NS != f.anchorGraphNs))) {
+      f.eagerInput = positionsNoisy; f.eagerNs = NS; f.anchorEager = true;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (!f.anchorGraph || positionsNoisy != f.anchorGraphInput || NS != f.anchorGraphNs) {
+      if (f.anchorGraph) CK(cudaGraphExecDestroy(f.anchorGraph));
+      cudaGraph_t g;
+      pdlClearPack();
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&f.anchorGraph, g, 0));
+      CK(cudaGraphDestroy(g));
+      f.anchorGraphInput = positionsNoisy; f.anchorGraphNs = NS;
+    }
+    CK(cudaGraphLaunch(f.anchorGraph, STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
+  if (f.ts.stepKind == DC_CACHE) {
+    if (!GRAPHS || STAGES || f.calls++ == 0 || !f.cacheEager ||
+        (newShape && (!f.cacheGraph || positionsNoisy != f.cacheGraphInput || NS != f.cacheGraphNs))) {
+      f.eagerInput = positionsNoisy; f.eagerNs = NS; f.cacheEager = true;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (!f.cacheGraph || positionsNoisy != f.cacheGraphInput || NS != f.cacheGraphNs) {
+      if (f.cacheGraph) CK(cudaGraphExecDestroy(f.cacheGraph));
+      cudaGraph_t g;
+      pdlClearPack();
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&f.cacheGraph, g, 0));
+      CK(cudaGraphDestroy(g));
+      f.cacheGraphInput = positionsNoisy; f.cacheGraphNs = NS;
+    }
+    CK(cudaGraphLaunch(f.cacheGraph, STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);

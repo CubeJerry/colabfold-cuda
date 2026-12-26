@@ -156,6 +156,98 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
     if (nk) { nk[i * 3] = nv0; nk[i * 3 + 1] = nv1; nk[i * 3 + 2] = nv2; }
   }
 }
+// Frame-locked Euler + noise pass for TaylorSeer segments: keeps the anchor's exact rigid coordinate
+// frame (no centroid shift, no random rotation/translation) so token transformer residuals remain
+// frame-consistent across anchor and forecast steps while still updating coordinates and churn noise.
+__global__ void __launch_bounds__(256)
+eulerLockNoiseK(float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
+                const uint64_t* __restrict__ seeds, uint32_t step, float injected, size_t atoms,
+                const float* __restrict__ denoised, float scale) {
+  const size_t k = blockIdx.y;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= atoms) return;
+  float* xs = x + k * atoms * 3;
+  float* ns = noisy + k * atoms * 3;
+  float v0, v1, v2;
+  if (denoised) {
+    const float* ds = denoised + k * atoms * 3;
+    const float n0 = ns[i * 3], n1 = ns[i * 3 + 1], n2 = ns[i * 3 + 2];
+    v0 = n0 + scale * (n0 - ds[i * 3]);
+    v1 = n1 + scale * (n1 - ds[i * 3 + 1]);
+    v2 = n2 + scale * (n2 - ds[i * 3 + 2]);
+  } else {
+    v0 = xs[i * 3]; v1 = xs[i * 3 + 1]; v2 = xs[i * 3 + 2];
+  }
+  if (__ldg(mask + i) == 0.f) { v0 = 0.f; v1 = 0.f; v2 = 0.f; }
+  xs[i * 3] = v0; xs[i * 3 + 1] = v1; xs[i * 3 + 2] = v2;
+  if (injected != 0.f) {
+    const uint64_t seed = __ldg(seeds + k);
+    ns[i * 3]     = v0 + injected * gaussian(seed, step, i * 3);
+    ns[i * 3 + 1] = v1 + injected * gaussian(seed, step, i * 3 + 1);
+    ns[i * 3 + 2] = v2 + injected * gaussian(seed, step, i * 3 + 2);
+  } else {
+    ns[i * 3] = v0; ns[i * 3 + 1] = v1; ns[i * 3 + 2] = v2;
+  }
+}
+struct DiffCacheStepPlan {
+  int kind = DC_PLAIN;
+  bool lockFrame = false;
+  int writeSlot = 0;
+  int currSlot = 0;
+  int prevSlot = 0;
+  float alpha = 0.f;
+};
+// Builds the per-step Frame-Locked ODE-tail TaylorSeer schedule:
+// full on warmup + churn, stride-2 token-transformer forecasting across the deterministic ODE tail
+// (steps 130..197 on 200-step geometric, starting at or after gammaMin), full on final 2 steps;
+// single locked rigid frame across the ODE tail so token residuals remain frame-consistent.
+inline std::vector<DiffCacheStepPlan> buildDiffCachePlan(int steps, const std::vector<double>& levels,
+                                                         const std::vector<float>& tHats,
+                                                         double gamma0, double gammaMin) {
+  std::vector<DiffCacheStepPlan> plan((size_t)steps);
+  if (steps < 40) return plan;
+  int firstOde = 0;
+  if (gamma0 != 0.0) {
+    firstOde = steps;
+    for (int s = steps - 1; s >= 0; --s) {
+      if (levels[s + 1] <= gammaMin) firstOde = s;
+      else break;
+    }
+  }
+  auto logU = [&](int s) -> double { return std::log(std::max((double)tHats[s], 1e-12)); };
+  auto safeAlpha = [](double u, double u1, double u0) -> float {
+    const double du = u1 - u0;
+    if (std::abs(du) <= 1e-6) return 0.f;
+    double a = (u - u1) / du;
+    if (!std::isfinite(a) || a < 0.0) return 0.f;
+    if (a > 1.25) a = 1.25;
+    return (float)a;
+  };
+  const int start = std::max((int)((long long)steps * 130 / 200), firstOde);
+  const int end = steps - 2;
+  const int segStart = (start >= firstOde + 2) ? (start - 2) : start;
+  if (segStart + 2 >= end) return plan;
+  int currSlot = 0, prevSlot = 0;
+  double uCurr = 0.0, uPrev = 0.0;
+  for (int s = segStart; s < end; ++s) {
+    const int off = s - segStart;
+    if (off == 0) {
+      currSlot = 0; prevSlot = 0; uCurr = logU(s);
+      plan[s] = { DC_ANCHOR, false, 0, 0, 0, 0.f };
+    } else if (off == 1) {
+      prevSlot = currSlot; currSlot = 1; uPrev = uCurr; uCurr = logU(s);
+      plan[s] = { DC_ANCHOR, true, 1, currSlot, prevSlot, 0.f };
+    } else if ((off & 1) == 1) {
+      const int ws = prevSlot;
+      prevSlot = currSlot; currSlot = ws;
+      uPrev = uCurr; uCurr = logU(s);
+      plan[s] = { DC_ANCHOR, true, ws, currSlot, prevSlot, 0.f };
+    } else {
+      plan[s] = { DC_CACHE, true, 0, currSlot, prevSlot, safeAlpha(logU(s), uCurr, uPrev) };
+    }
+  }
+  return plan;
+}
 // The same step as two launches, for a sample of many atoms (the kernel above is ONE block a sample: 8,000 atoms' Gaussians on 1,024
 // threads): the centroid by that block's reduction (the same sums in the same order: the same bits), then the augmentation and the
 // noise an atom a thread over as many blocks as the atoms ask for.
@@ -1040,12 +1132,27 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double previous = levels[s], level = levels[s + 1];
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
+  const bool tsEligible = diffCacheEnabled() && dfOpt && steps >= 40 && !STAGES && !opt.multistep &&
+                          opt.motifSlots.empty() && !splitTokens() && sh::DLO < 0 &&
+                          !M.has("oracle.stages.stages.transformer.out") &&
+                          !M.has("oracle.stages.stages.encoder.tokenAct") &&
+                          !M.has("oracle.stages.stages.decoder.update");
+  bool tsActive = false;
+  std::vector<DiffCacheStepPlan> tsPlan;
+  if (tsEligible) {
+    const size_t perTok = (size_t)M.meta("diffusion.perTokenChannels");
+    const size_t tsBytes = 3ull * (size_t)ns * (size_t)dfOpt->n * perTok * sizeof(float) + 4096;
+    if (roomFor(tsBytes)) {
+      tsPlan = buildDiffCachePlan(steps, levels, tHats, gamma0, gammaMin);
+      for (const auto& sp : tsPlan) if (sp.kind == DC_CACHE) { tsActive = true; break; }
+    }
+  }
 #if CUDART_VERSION >= 12040
   // (the steps as a CUDA while loop, on a Hopper card: the host launches one graph for the whole diffusion)
   // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
-  const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  const bool loopPath = !tsActive && hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
                         !realign && !opt.multistep && steps >= 2;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
@@ -1215,16 +1322,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     return download(dX, all3);
   }
 #endif
+  struct TsCleanup {
+    DiffusionFold* df = nullptr;
+    bool active = false;
+    ~TsCleanup() {
+      if (active && df) {
+        const bool mayThrow = std::uncaught_exceptions() == 0;
+        if (mayThrow) CK(cudaStreamSynchronize(STREAM));
+        else (void)cudaStreamSynchronize(STREAM);
+        df->resetTaylorSeer(mayThrow);
+        if (mayThrow) releaseScratch({ "ts." });
+      }
+    }
+  } tsCleanup{ dfOpt, tsActive };
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
-    centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
-                                                   dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
+    if (tsActive && tsPlan[step - 1].lockFrame) {
+      eulerLockNoiseK<<<dim3((unsigned)((atoms + 255) / 256), (unsigned)ns), 256, 0, STREAM>>>(
+          dX, dNoisy, dMask, dSeeds, (uint32_t)step, (float)injected, atoms, pendingD, pendingCoef);
+    } else {
+      centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
+                                                     dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
+    }
     pendingD = nullptr;
+    if (tsActive) {
+      const DiffCacheStepPlan& sp = tsPlan[step - 1];
+      dfOpt->ts = { sp.kind, sp.writeSlot, sp.currSlot, sp.prevSlot, sp.alpha };
+    }
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    if (tsActive) dfOpt->ts.stepKind = DC_PLAIN;
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
