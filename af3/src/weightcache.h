@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/file.h>
@@ -64,15 +65,23 @@ struct WeightCacheRecord {
 // Separate processes (or --multi workers) may initialize the same language
 // tower concurrently. Publish one complete extraction, then reuse it.
 struct WeightCacheLock {
-  int fd;
+  int fd = -1;
   explicit WeightCacheLock(const std::string& path) {
     fd = open(path.c_str(), O_CREAT | O_RDWR, 0644);
-    if (fd < 0 || flock(fd, LOCK_EX)) {
+    if (fd < 0) {
       fprintf(stderr, "cannot lock weight cache %s: %s\n", path.c_str(), strerror(errno));
       LF_WEIGHTCACHE_EXIT(1);
     }
+    while (flock(fd, LOCK_EX) != 0) {
+      if (errno == EINTR) continue;
+      const int err = errno;
+      close(fd);
+      fd = -1;
+      fprintf(stderr, "cannot lock weight cache %s: %s\n", path.c_str(), strerror(err));
+      LF_WEIGHTCACHE_EXIT(1);
+    }
   }
-  ~WeightCacheLock() { flock(fd, LOCK_UN); close(fd); }
+  ~WeightCacheLock() { if (fd >= 0) { flock(fd, LOCK_UN); close(fd); } }
   WeightCacheLock(const WeightCacheLock&) = delete;
   WeightCacheLock& operator=(const WeightCacheLock&) = delete;
 };
@@ -94,6 +103,12 @@ inline bool elementCount(const std::vector<int32_t>& shape, size_t& n) {
   return true;
 }
 
+#ifdef O_BINARY
+inline constexpr int kOpenReadOnly = O_RDONLY | O_BINARY;
+#else
+inline constexpr int kOpenReadOnly = O_RDONLY;
+#endif
+
 struct FdGuard {
   int fd = -1;
   explicit FdGuard(int f) noexcept : fd(f) {}
@@ -101,6 +116,87 @@ struct FdGuard {
   FdGuard(const FdGuard&) = delete;
   FdGuard& operator=(const FdGuard&) = delete;
 };
+
+struct FileGuard {
+  FILE* fp = nullptr;
+  FileGuard() noexcept = default;
+  explicit FileGuard(FILE* f) noexcept : fp(f) {}
+  int close() noexcept {
+    if (!fp) return 0;
+    FILE* f = fp;
+    fp = nullptr;
+    return fclose(f);
+  }
+  ~FileGuard() noexcept { if (fp) fclose(fp); }
+  FileGuard(const FileGuard&) = delete;
+  FileGuard& operator=(const FileGuard&) = delete;
+};
+
+struct DlGuard {
+  void* lib = nullptr;
+  explicit DlGuard(void* h) noexcept : lib(h) {}
+  ~DlGuard() noexcept { if (lib) dlclose(lib); }
+  DlGuard(const DlGuard&) = delete;
+  DlGuard& operator=(const DlGuard&) = delete;
+};
+
+struct ZstdStreamGuard {
+  void* ds = nullptr;
+  size_t (*release)(void*) = nullptr;
+  ZstdStreamGuard(void* s, size_t (*fn)(void*)) noexcept : ds(s), release(fn) {}
+  void reset() noexcept {
+    if (ds && release) release(ds);
+    ds = nullptr;
+  }
+  ~ZstdStreamGuard() noexcept { reset(); }
+  ZstdStreamGuard(const ZstdStreamGuard&) = delete;
+  ZstdStreamGuard& operator=(const ZstdStreamGuard&) = delete;
+};
+
+struct TempDirGuard {
+  std::string path;
+  explicit TempDirGuard(std::string p) : path(std::move(p)) {}
+  void disarm() noexcept { path.clear(); }
+  ~TempDirGuard() noexcept {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+  TempDirGuard(const TempDirGuard&) = delete;
+  TempDirGuard& operator=(const TempDirGuard&) = delete;
+};
+
+inline bool parseUint64Exact(const std::string& s, uint64_t& out) noexcept {
+  if (s.empty()) return false;
+  uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    const uint64_t d = (uint64_t)(c - '0');
+    if (v > (UINT64_MAX - d) / 10u) return false;
+    v = v * 10u + d;
+  }
+  out = v;
+  return true;
+}
+
+inline std::string stripTrailingSlashes(std::string s) {
+  while (s.size() > 1 && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+  return s;
+}
+
+inline std::string readSourceBasename(const std::string& dir) {
+  std::ifstream src(dir + "/.source");
+  if (!src) return {};
+  std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+  auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (!url.empty() && isSpace(url.back())) url.pop_back();
+  size_t first = 0;
+  while (first < url.size() && isSpace(url[first])) ++first;
+  if (first > 0) url.erase(0, first);
+  const size_t slash = url.find_last_of("/\\");
+  return slash == std::string::npos ? url : url.substr(slash + 1);
+}
 
 inline bool preadAll(int fd, void* dst, size_t n, uint64_t off) noexcept {
   auto* p = static_cast<unsigned char*>(dst);
@@ -181,19 +277,31 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
   std::ifstream sizes(dir + "/sizes");
   const bool hasSizes = bool(sizes);
   std::map<std::string, uint64_t> sizeOf;
-  std::string file;
-  uint64_t size;
-  while (sizes >> file >> size) sizeOf[file] = size;
+  if (hasSizes) {
+    std::string sline;
+    while (std::getline(sizes, sline)) {
+      std::istringstream row(sline);
+      std::string file, sizeStr, extra;
+      uint64_t size = 0;
+      if (!(row >> file >> sizeStr) || (row >> extra)) return {};
+      if (file.find_first_not_of("0123456789") != std::string::npos) return {};
+      if (!weightcache_detail::parseUint64Exact(sizeStr, size) || size == 0) return {};
+      if (!sizeOf.emplace(file, size).second) return {};
+    }
+    if (sizes.bad()) return {};
+  }
+  std::set<std::string> seen;
   std::vector<unsigned char> bigHdr;
   while (std::getline(done, line)) {
     std::istringstream row(line);
-    std::string name;
-    row >> name;
-    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) return {};
-    if (hasSizes && (!sizeOf.count(name) || !sizeOf[name])) return {};
+    std::string name, extra;
+    if (!(row >> name) || (row >> extra)) return {};
+    if (name.find_first_not_of("0123456789") != std::string::npos) return {};
+    if (!seen.insert(name).second) return {};
+    if (hasSizes && !sizeOf.count(name)) return {};
     uint64_t expected = hasSizes ? sizeOf[name] : 0;
     const std::string path = dir + "/" + name;
-    int fd = open(path.c_str(), O_RDONLY);
+    int fd = open(path.c_str(), weightcache_detail::kOpenReadOnly);
     struct stat st;
     if (fd < 0) return {};
     weightcache_detail::FdGuard fdGuard(fd);
@@ -241,6 +349,8 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
     if (!valid || at != bytes) return {};
     files.push_back(path);
   }
+  if (done.bad()) return {};
+  if (hasSizes && sizeOf.size() != files.size()) return {};
   if (outRecs && !files.empty()) {
     if (outRecs->empty()) outRecs->swap(localRecs);
     else {
@@ -251,7 +361,8 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
   return files;
 }
 
-inline std::string weightCacheTemporary(const std::string& dir) {
+inline std::string weightCacheTemporary(const std::string& rawDir) {
+  const std::string dir = weightcache_detail::stripTrailingSlashes(rawDir);
   // (called with the cache's lock held, so nothing else is writing beside it: a damaged published cache and any
   // <dir>.part.* left by a process that died mid-write are deleted, not kept - each can be several GB)
   auto removeTree = [](const std::string& path) {
@@ -267,9 +378,13 @@ inline std::string weightCacheTemporary(const std::string& dir) {
     std::filesystem::path base(dir);
     std::error_code ec;
     const std::string stem = base.filename().string();
-    for (auto& e : std::filesystem::directory_iterator(base.parent_path().empty() ? "." : base.parent_path(), ec)) {
-      const std::string n = e.path().filename().string();
-      if (n.rfind(stem + ".part.", 0) == 0 || n.rfind(stem + ".invalid.", 0) == 0) removeTree(e.path().string());
+    if (!stem.empty()) {
+      std::vector<std::string> stale;
+      for (auto& e : std::filesystem::directory_iterator(base.parent_path().empty() ? "." : base.parent_path(), ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind(stem + ".part.", 0) == 0 || n.rfind(stem + ".invalid.", 0) == 0) stale.push_back(e.path().string());
+      }
+      for (const auto& s : stale) removeTree(s);
     }
   }
   std::string tmp = dir + ".part.XXXXXX";
@@ -303,6 +418,7 @@ inline std::vector<std::string> blobShards(const std::string& blob,
   void* lib = dlopen("libzstd.so.1", RTLD_NOW);
   if (!lib) lib = dlopen("libzstd.so", RTLD_NOW);
   if (!lib) { fprintf(stderr, "reading %s needs libzstd (libzstd.so.1): %s\n", blob.c_str(), dlerror()); LF_WEIGHTCACHE_EXIT(1); }
+  weightcache_detail::DlGuard libGuard(lib);
   auto sym = [&](const char* n) { void* f = dlsym(lib, n); if (!f) { fprintf(stderr, "libzstd has no %s\n", n); LF_WEIGHTCACHE_EXIT(1); } return f; };
   auto create = (void* (*)())sym("ZSTD_createDStream");
   auto init = (size_t (*)(void*))sym("ZSTD_initDStream");
@@ -310,11 +426,12 @@ inline std::vector<std::string> blobShards(const std::string& blob,
   auto isError = (unsigned (*)(size_t))sym("ZSTD_isError");
   auto errName = (const char* (*)(size_t))sym("ZSTD_getErrorName");
   auto release = (size_t (*)(void*))sym("ZSTD_freeDStream");
-  FILE* in = fopen(blob.c_str(), "rb");
-  if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+  weightcache_detail::FileGuard inGuard(fopen(blob.c_str(), "rb"));
+  if (!inGuard.fp) { fprintf(stderr, "cannot read %s\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   std::string tmp = weightCacheTemporary(dir);
+  weightcache_detail::TempDirGuard tmpGuard(tmp);
   // the decompressed stream in order; whole records cut into shards as they complete
-  std::vector<char> pending; std::vector<std::string> names; FILE* out = nullptr; size_t inShard = 0;
+  std::vector<char> pending; std::vector<std::string> names; weightcache_detail::FileGuard outGuard; size_t inShard = 0;
   auto emit = [&](bool flushAll) {
     size_t at = 0;
     for (;;) {
@@ -330,13 +447,13 @@ inline std::vector<std::string> blobShards(const std::string& blob,
       // (never before a `__q_scale`: an int8 tensor's scales share its shard)
       std::string nm(pending.data() + at + 20 + h[0], (size_t)h[1]);
       bool scale = nm.size() > 9 && !nm.compare(nm.size() - 9, 9, "__q_scale");
-      if (!out || (inShard > 0 && inShard + len > BLOB_SHARD && !scale)) {
-        if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+      if (!outGuard.fp || (inShard > 0 && inShard + len > BLOB_SHARD && !scale)) {
+        if (outGuard.fp && outGuard.close()) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1); }
         char file[16]; snprintf(file, sizeof file, "%03zu", names.size()); names.push_back(file);
-        out = fopen((tmp + "/" + file).c_str(), "wb"); inShard = 0;
-        if (!out) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); LF_WEIGHTCACHE_EXIT(1); }
+        outGuard.fp = fopen((tmp + "/" + file).c_str(), "wb"); inShard = 0;
+        if (!outGuard.fp) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); LF_WEIGHTCACHE_EXIT(1); }
       }
-      if (fwrite(pending.data() + at, 1, len, out) != len) {
+      if (fwrite(pending.data() + at, 1, len, outGuard.fp) != len) {
         fprintf(stderr, "cannot write %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1);
       }
       inShard += len; at += len;
@@ -344,7 +461,12 @@ inline std::vector<std::string> blobShards(const std::string& blob,
     pending.erase(pending.begin(), pending.begin() + at);
     if (flushAll && !pending.empty()) { fprintf(stderr, "%s: a truncated record\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   };
-  void* ds = create(); init(ds);
+  void* ds = create();
+  if (!ds) { fprintf(stderr, "%s: ZSTD_createDStream failed\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+  weightcache_detail::ZstdStreamGuard dsGuard(ds, release);
+  if (const size_t initRes = init(ds); isError(initRes)) {
+    fprintf(stderr, "%s: %s\n", blob.c_str(), errName(initRes)); LF_WEIGHTCACHE_EXIT(1);
+  }
   std::vector<char> ib(1 << 20), ob(1 << 22);
   size_t got, last = 0;
   auto take = [&](ZstdIn& zi) {
@@ -355,17 +477,28 @@ inline std::vector<std::string> blobShards(const std::string& blob,
     if (pending.size() > (64u << 20)) emit(false);
     return zo.pos;
   };
-  while ((got = fread(ib.data(), 1, ib.size(), in)) > 0) { ZstdIn zi{ ib.data(), got, 0 }; while (zi.pos < zi.size) take(zi); }
+  while ((got = fread(ib.data(), 1, ib.size(), inGuard.fp)) > 0) {
+    ZstdIn zi{ ib.data(), got, 0 };
+    while (zi.pos < zi.size) {
+      const size_t before = zi.pos;
+      if (take(zi) == 0 && zi.pos == before) {
+        fprintf(stderr, "%s: zstd decompression made no progress\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1);
+      }
+    }
+  }
   while (last != 0) { ZstdIn zi{ nullptr, 0, 0 }; if (take(zi) == 0) break; }   // (0: the frame is done)
-  bool readBad = ferror(in) != 0;
-  release(ds);
-  if (fclose(in) || readBad) { fprintf(stderr, "cannot read %s\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+  bool readBad = ferror(inGuard.fp) != 0;
+  dsGuard.reset();
+  if (inGuard.close() || readBad) { fprintf(stderr, "cannot read %s\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   emit(true);
-  if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+  if (outGuard.fp && outGuard.close()) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   weightCacheComplete(tmp, names);
   if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); LF_WEIGHTCACHE_EXIT(1); }
-  return listed();
+  tmpGuard.disarm();
+  auto have = listed();
+  if (have.empty()) { fprintf(stderr, "incomplete weight cache %s\n", dir.c_str()); LF_WEIGHTCACHE_EXIT(1); }
+  return have;
 }
 
 // A blob's companion `<model>.lm.npz` (af3-any-model's ESMFold2: its language-model shim, published beside the blob):
@@ -383,18 +516,28 @@ inline std::vector<std::string> npzShards(const std::string& npz,
   auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); LF_WEIGHTCACHE_EXIT(1); };
   if (!in) fail("cannot read");
   std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (in.bad()) fail("cannot read");
   auto need = [&](size_t at, size_t n) {
     if (at > z.size() || n > z.size() - at) fail("truncated or malformed zip");
   };
   auto u16 = [&](size_t at) { need(at, 2); return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
   auto u32 = [&](size_t at) { need(at, 4); return u16(at) | u16(at + 2) << 16; };
   auto u64 = [&](size_t at) { need(at, 8); return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
-  size_t eocd = z.rfind(std::string("PK\x05\x06", 4));
-  if (z.size() < 22 || eocd == std::string::npos || eocd > z.size() - 22) fail("not a zip");
+  if (z.size() < 22) fail("not a zip");
+  size_t eocd = std::string::npos;
+  const size_t minEocd = z.size() > 65557 ? z.size() - 65557 : 0;
+  for (size_t pos = z.size() - 22; ; --pos) {
+    if (z.compare(pos, 4, "PK\x05\x06", 4) == 0 && pos + 22 + u16(pos + 20) == z.size()) {
+      eocd = pos;
+      break;
+    }
+    if (pos == minEocd) break;
+  }
+  if (eocd == std::string::npos) fail("not a zip");
   uint64_t entries = u16(eocd + 10), cd = u32(eocd + 16);
   if (cd == 0xffffffffu || entries == 0xffff) {      // (zip64: the record the locator names)
-    size_t loc = z.rfind(std::string("PK\x06\x07", 4));
-    if (loc == std::string::npos || loc > z.size() - 20) fail("a zip64 archive with no locator");
+    if (eocd < 20 || u32(eocd - 20) != 0x07064b50u) fail("a zip64 archive with no locator");
+    const size_t loc = eocd - 20;
     uint64_t e64 = u64(loc + 8);
     if (e64 > z.size() || z.size() - (size_t)e64 < 56 || u32((size_t)e64) != 0x06064b50u)
       fail("a malformed zip64 end of central directory");
@@ -402,7 +545,9 @@ inline std::vector<std::string> npzShards(const std::string& npz,
   }
   if (cd > z.size()) fail("central directory past end of file");
   std::string tmp = weightCacheTemporary(dir);
-  FILE* out = fopen((tmp + "/000").c_str(), "wb");
+  weightcache_detail::TempDirGuard tmpGuard(tmp);
+  weightcache_detail::FileGuard outGuard(fopen((tmp + "/000").c_str(), "wb"));
+  FILE* out = outGuard.fp;
   if (!out) fail("cannot write " + tmp);
   size_t at = (size_t)cd;
   for (uint64_t k = 0; k < entries; ++k) {
@@ -455,7 +600,7 @@ inline std::vector<std::string> npzShards(const std::string& npz,
         size_t p = d.find_first_not_of(" \t");
         if (p == std::string::npos) continue;
         char* end = nullptr; errno = 0;
-        long dv = std::strtol(d.c_str() + p, &end, 10);
+        long long dv = std::strtoll(d.c_str() + p, &end, 10);
         while (end && (*end == ' ' || *end == '\t')) ++end;
         if (!end || *end != '\0' || errno == ERANGE || dv < 0 || dv > INT32_MAX) fail(name + ": malformed .npy shape");
         shape.push_back((int32_t)dv);
@@ -487,10 +632,11 @@ inline std::vector<std::string> npzShards(const std::string& npz,
     }
     fwrite(c.data(), 4, n, out);
   }
-  const bool writeBad = ferror(out) != 0;
-  if (fclose(out) || writeBad) fail("cannot write " + tmp);
+  const bool writeBad = ferror(outGuard.fp) != 0;
+  if (outGuard.close() || writeBad) fail("cannot write " + tmp);
   weightCacheComplete(tmp, {"000"});
   if (rename(tmp.c_str(), dir.c_str())) fail("cannot write " + dir);
+  tmpGuard.disarm();
   if (outRecs) {
     auto have = weightCacheShards(dir, outRecs, fileOffset);
     if (have.empty()) fail("incomplete weight cache " + dir);
@@ -501,12 +647,38 @@ inline std::vector<std::string> npzShards(const std::string& npz,
 
 // a blob directory's companion *.lm.npz ("" for none)
 inline std::string findNpz(const std::string& dir) {
-  std::string found;
+  std::vector<std::string> found;
   if (DIR* d = opendir(dir.c_str())) {
-    while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 7 && !n.compare(n.size() - 7, 7, ".lm.npz")) found = dir + "/" + n; }
+    while (dirent* e = readdir(d)) {
+      std::string n = e->d_name;
+      if (n.size() > 7 && !n.compare(n.size() - 7, 7, ".lm.npz")) found.push_back(std::move(n));
+    }
     closedir(d);
   }
-  return found;
+  if (found.size() > 1) {
+    const std::string named = weightcache_detail::readSourceBasename(dir);
+    if (named.size() > 8 && named.compare(named.size() - 8, 8, ".bin.zst") == 0) {
+      const std::string stem = named.substr(0, named.size() - 8);
+      std::string stripped = stem;
+      for (const char* suf : {".int8", ".fp16", ".bf16"}) {
+        const size_t sl = std::strlen(suf);
+        if (stripped.size() > sl && !stripped.compare(stripped.size() - sl, sl, suf)) {
+          stripped.resize(stripped.size() - sl);
+          break;
+        }
+      }
+      const std::string exact = stem + ".lm.npz", base = stripped + ".lm.npz";
+      for (const std::string& n : found) if (n == exact) { found = {n}; break; }
+      if (found.size() > 1 && base != exact) {
+        for (const std::string& n : found) if (n == base) { found = {n}; break; }
+      }
+    }
+  }
+  if (found.size() > 1) {
+    fprintf(stderr, "%s holds more than one *.lm.npz\n", dir.c_str());
+    LF_WEIGHTCACHE_EXIT(1);
+  }
+  return found.empty() ? "" : dir + "/" + found[0];
 }
 
 // the one *.bin.zst a directory holds (refused when it holds none: a LocalFold bundle - manifest.json and shards - is
@@ -521,12 +693,7 @@ inline std::string findBlob(const std::string& dir) {
   // cache can each fetch their own form - ESMFold2.1 is <name>.int8.bin.zst from colabfold-cpp a37e069 and
   // <name>.bin.zst before it - so the directory holds both and the older fetcher does not clear the newer's file.
   if (found.size() > 1) {
-    std::ifstream src(dir + "/.source");
-    std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
-    while (!url.empty() && (url.back() == '\n' || url.back() == '\r' || url.back() == ' ' || url.back() == '\t'))
-      url.pop_back();
-    const size_t slash = url.rfind('/');
-    std::string named = slash == std::string::npos ? url : url.substr(slash + 1);
+    const std::string named = weightcache_detail::readSourceBasename(dir);
     for (const std::string& n : found) if (n == named) { found = {n}; break; }
   }
   if (found.size() != 1) {
