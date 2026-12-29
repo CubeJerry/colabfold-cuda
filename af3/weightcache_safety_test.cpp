@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -17,7 +18,11 @@ struct TestExitError : std::runtime_error {
   int code;
   explicit TestExitError(int c) : std::runtime_error("lfExit(" + std::to_string(c) + ")"), code(c) {}
 };
-[[noreturn]] inline void testLfExit(int code) { throw TestExitError(code); }
+inline std::function<void()> gBeforeExitHook;
+[[noreturn]] inline void testLfExit(int code) {
+  if (gBeforeExitHook) gBeforeExitHook();
+  throw TestExitError(code);
+}
 #define LF_WEIGHTCACHE_EXIT(code) testLfExit(code)
 
 #include "weightcache.h"
@@ -256,6 +261,31 @@ void testFindNpzMultiDisambiguation(const std::string& root) {
 
   std::filesystem::remove(d2 + "/.source");
   checkExits([&] { (void)findNpz(d2); }, "findNpz refuses ambiguous multi-*.lm.npz without .source");
+
+  // Stale .source naming absent b.bin.zst must not cross-pair lone a.bin.zst with b.lm.npz.
+  {
+    const std::string ds = root + "/npz_stale_source";
+    std::filesystem::create_directories(ds);
+    writeFile(ds + "/a.bin.zst", "blob_a");
+    writeFile(ds + "/a.lm.npz", "npz_a");
+    writeFile(ds + "/b.lm.npz", "npz_b");
+    writeFile(ds + "/.source", "b.bin.zst\n");
+    try {
+      check(endsWith(findBlob(ds), "/a.bin.zst"), "findBlob selects lone a.bin.zst despite stale .source");
+      check(endsWith(findNpz(ds), "/a.lm.npz"), "findNpz pairs lone a.bin.zst with a.lm.npz despite stale .source");
+    } catch (const TestExitError&) {
+      check(false, "findNpz pairs lone a.bin.zst with a.lm.npz despite stale .source (threw exit)");
+    }
+  }
+  {
+    const std::string ds2 = root + "/npz_stale_source_unmatched";
+    std::filesystem::create_directories(ds2);
+    writeFile(ds2 + "/a.bin.zst", "blob_a");
+    writeFile(ds2 + "/b.lm.npz", "npz_b");
+    writeFile(ds2 + "/c.lm.npz", "npz_c");
+    writeFile(ds2 + "/.source", "b.bin.zst\n");
+    checkExits([&] { (void)findNpz(ds2); }, "findNpz refuses stale .source when lone blob has no matching .lm.npz");
+  }
 }
 
 void testManifestConsistency(const std::string& root) {
@@ -321,6 +351,32 @@ void testManifestConsistency(const std::string& root) {
     check(weightCacheShards(dir, &recs, 0).empty() && recs.empty(),
           "weightCacheShards rejects malformed trailing line in sizes");
   }
+
+  // 5. Unreadable / non-regular sizes entry must reject cache rather than silently setting hasSizes = false.
+  {
+    const std::string dir = root + "/sizes_is_dir";
+    std::filesystem::create_directories(dir + "/sizes");
+    writeFile(dir + "/000", s0);
+    writeFile(dir + "/done", "000\n");
+    std::vector<WeightCacheRecord> recs;
+    check(weightCacheShards(dir, &recs, 0).empty() && recs.empty(),
+          "weightCacheShards rejects directory sizes instead of treating cache as legacy");
+  }
+#ifndef _WIN32
+  if (::geteuid() != 0) {
+    const std::string dir = root + "/sizes_chmod000";
+    std::filesystem::create_directories(dir);
+    writeFile(dir + "/000", s0);
+    writeFile(dir + "/done", "000\n");
+    writeFile(dir + "/sizes", "000 999999\n");
+    ::chmod((dir + "/sizes").c_str(), 0000);
+    std::vector<WeightCacheRecord> recs;
+    const auto got = weightCacheShards(dir, &recs, 0);
+    ::chmod((dir + "/sizes").c_str(), 0644);
+    check(got.empty() && recs.empty(),
+          "weightCacheShards rejects chmod 000 sizes instead of silently skipping size check");
+  }
+#endif
 }
 
 void testNpzZipCommentAndZip64Locator(const std::string& root) {
@@ -359,6 +415,99 @@ void testNpzZipCommentAndZip64Locator(const std::string& root) {
       check(false, "npzShards locates Zip64 locator at eocd-20 despite PK\\x06\\x07 in comment (threw exit)");
     }
   }
+
+  // 3. Valid 2-entry ZIP whose comment is a forged 22-byte EOCD pointing to only entry 2 ("y"):
+  //    npzShards must validate CD consistency, skip the forged EOCD, and extract BOTH ["x", "y"].
+  {
+    const std::string npz = root + "/two_forged_eocd.lm.npz";
+    const std::string npyX = makeNpyF32({1}, {1.f});
+    const std::string npyY = makeNpyF32({1}, {2.f});
+    std::string body, cdX, cdY;
+    auto appendEntry = [&](const std::string& name, const std::string& data, std::string& cdOut) {
+      const uint32_t localOff = (uint32_t)body.size();
+      const std::string fname = name + ".npy";
+      body.append("PK\x03\x04", 4);
+      put16(body, 20); put16(body, 0); put16(body, 0); put16(body, 0); put16(body, 0);
+      put32(body, 0); put32(body, (uint32_t)data.size()); put32(body, (uint32_t)data.size());
+      put16(body, (uint16_t)fname.size()); put16(body, 0);
+      body += fname;
+      body += data;
+      cdOut.append("PK\x01\x02", 4);
+      put16(cdOut, 20); put16(cdOut, 20); put16(cdOut, 0); put16(cdOut, 0); put16(cdOut, 0); put16(cdOut, 0);
+      put32(cdOut, 0); put32(cdOut, (uint32_t)data.size()); put32(cdOut, (uint32_t)data.size());
+      put16(cdOut, (uint16_t)fname.size()); put16(cdOut, 0); put16(cdOut, 0); put16(cdOut, 0); put16(cdOut, 0);
+      put32(cdOut, 0); put32(cdOut, localOff);
+      cdOut += fname;
+    };
+    appendEntry("x", npyX, cdX);
+    appendEntry("y", npyY, cdY);
+    const uint32_t cdOff = (uint32_t)body.size();
+    const uint32_t cdYOff = cdOff + (uint32_t)cdX.size();
+    body += cdX;
+    body += cdY;
+    std::string forgedEocd;
+    forgedEocd.append("PK\x05\x06", 4);
+    put16(forgedEocd, 0); put16(forgedEocd, 0);
+    put16(forgedEocd, 1); put16(forgedEocd, 1);
+    put32(forgedEocd, (uint32_t)cdY.size());
+    put32(forgedEocd, cdYOff);
+    put16(forgedEocd, 0);
+    // Real EOCD with forgedEocd as its comment.
+    body.append("PK\x05\x06", 4);
+    put16(body, 0); put16(body, 0);
+    put16(body, 2); put16(body, 2);
+    put32(body, (uint32_t)(cdX.size() + cdY.size()));
+    put32(body, cdOff);
+    put16(body, (uint16_t)forgedEocd.size());
+    body += forgedEocd;
+    writeFile(npz, body);
+    std::vector<WeightCacheRecord> recs;
+    try {
+      const auto shards = npzShards(npz, &recs, 0);
+      check(shards.size() == 1 && recs.size() == 2 && recs[0].name == "x" && recs[1].name == "y",
+            "npzShards ignores forged EOCD inside ZIP comment and extracts both x and y");
+    } catch (const TestExitError&) {
+      check(false, "npzShards ignores forged EOCD inside ZIP comment (threw exit)");
+    }
+  }
+
+  // 4. Malformed .npy shapes "(1,,1)", "(,1)", "(,)", and embedded-NUL "(1\0x,)" must be rejected.
+  {
+    auto makeRawShapeNpy = [](const std::string& shapeInner, const std::vector<float>& vals) {
+      std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (" + shapeInner + "), }";
+      while ((10 + hdr.size() + 1) % 16 != 0) hdr.push_back(' ');
+      hdr.push_back('\n');
+      std::string out = "\x93NUMPY";
+      out.push_back(1);
+      out.push_back(0);
+      put16(out, (uint16_t)hdr.size());
+      out += hdr;
+      out.append(reinterpret_cast<const char*>(vals.data()), vals.size() * sizeof(float));
+      return out;
+    };
+    const std::string badShapes[] = {
+        "1,,1",
+        ",1",
+        ",",
+        std::string("1\0x,", 4),
+    };
+    for (size_t idx = 0; idx < sizeof(badShapes) / sizeof(badShapes[0]); ++idx) {
+      const std::string npz = root + "/bad_shape_" + std::to_string(idx) + ".lm.npz";
+      writeCustomNpz(npz, "bad", makeRawShapeNpy(badShapes[idx], {1.f}), 0, "", false);
+      checkExits([&] { (void)npzShards(npz); }, "npzShards rejects malformed .npy shape");
+    }
+    // Valid 0-D scalar "()" must still succeed.
+    const std::string scalarNpz = root + "/scalar_shape.lm.npz";
+    writeCustomNpz(scalarNpz, "s0", makeRawShapeNpy("", {42.f}), 0, "", false);
+    std::vector<WeightCacheRecord> recs;
+    try {
+      const auto shards = npzShards(scalarNpz, &recs, 0);
+      check(shards.size() == 1 && recs.size() == 1 && recs[0].name == "s0" && recs[0].shape.empty(),
+            "npzShards accepts valid 0-D scalar shape ()");
+    } catch (const TestExitError&) {
+      check(false, "npzShards accepts valid 0-D scalar shape () (threw exit)");
+    }
+  }
 }
 
 void testErrorPathCleanupNoPartLeaks(const std::string& root) {
@@ -369,7 +518,35 @@ void testErrorPathCleanupNoPartLeaks(const std::string& root) {
   // method=8 (deflate) fails inside the entry loop AFTER weightCacheTemporary() and fopen(tmp+"/000").
   writeCustomNpz(npz, "w_deflate", npy, 8, "", false);
 
+  // Verify .part.* is already deleted BEFORE LF_WEIGHTCACHE_EXIT runs (production lfExit calls _exit,
+  // which bypasses C++ stack unwinding and ~TempDirGuard()).
+  bool sawPartBeforeExit = false;
+  gBeforeExitHook = [&]() {
+    for (const auto& e : std::filesystem::directory_iterator(sub)) {
+      if (e.path().filename().string().find(".part.") != std::string::npos) sawPartBeforeExit = true;
+    }
+  };
   checkExits([&] { (void)npzShards(npz); }, "npzShards rejects compressed member");
+  gBeforeExitHook = {};
+  check(!sawPartBeforeExit, "npzShards cleans up .part.* temp dir BEFORE LF_WEIGHTCACHE_EXIT (_exit safety)");
+
+  // Also verify weightCacheComplete failure (empty 0-entry ZIP -> 0-byte shard) removes .part.* BEFORE exit.
+  {
+    const std::string emptyNpz = sub + "/empty.lm.npz";
+    std::string eocdOnly;
+    eocdOnly.append("PK\x05\x06", 4);
+    eocdOnly.append(18, '\0');
+    writeFile(emptyNpz, eocdOnly);
+    bool sawEmptyPartBeforeExit = false;
+    gBeforeExitHook = [&]() {
+      for (const auto& e : std::filesystem::directory_iterator(sub)) {
+        if (e.path().filename().string().find(".part.") != std::string::npos) sawEmptyPartBeforeExit = true;
+      }
+    };
+    checkExits([&] { (void)npzShards(emptyNpz); }, "npzShards rejects empty ZIP in weightCacheComplete");
+    gBeforeExitHook = {};
+    check(!sawEmptyPartBeforeExit, "weightCacheComplete cleans up .part.* temp dir BEFORE LF_WEIGHTCACHE_EXIT");
+  }
 
   // Verify no stale .part.* directory remains on disk.
   bool foundPart = false;
